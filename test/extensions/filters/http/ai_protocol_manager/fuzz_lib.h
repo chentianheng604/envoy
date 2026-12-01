@@ -54,9 +54,17 @@ public:
                     uint32_t decoder_buffer_limit = 0);
 
   void decodeHeaders(Http::TestRequestHeaderMapImpl headers);
+  void decodeData(absl::string_view data, bool end_stream);
   void decodeBody(absl::string_view body, uint64_t seed = 0, bool fragmented = false);
   void encodeHeaders(Http::TestResponseHeaderMapImpl headers);
+  void encodeData(absl::string_view data, bool end_stream);
   void encodeBody(absl::string_view body, uint64_t seed = 0, bool fragmented = false);
+  // The write buffer towards the upstream (request body) or the downstream (response body) fills
+  // up or drains, which Envoy reports to the filter as a high or low watermark.
+  void setUpstreamWriteBufferFull(bool full);
+  void setDownstreamWriteBufferFull(bool full);
+  void runEventLoopOnce();
+  // Destroys the filter, whether or not the stream has completed.
   Result finish();
 
   static void verifyEquivalent(const Result& fragmented, const Result& whole);
@@ -73,6 +81,11 @@ private:
   Event::DispatcherPtr dispatcher_;
   const RouteConfig* route_config_{nullptr};
   uint32_t decoder_buffer_limit_{0};
+  // The mock decoder callbacks record who subscribed to downstream watermarks, but not to upstream
+  // ones.
+  Http::UpstreamWatermarkCallbacks* upstream_watermark_callbacks_{nullptr};
+  bool upstream_write_buffer_full_{false};
+  bool downstream_write_buffer_full_{false};
   std::unique_ptr<AiProtocolManagerFilter> filter_;
   Result result_;
 };

@@ -10,6 +10,8 @@
 #include "test/extensions/filters/http/ai_protocol_manager/fuzz_lib.h"
 #include "test/fuzz/fuzz_runner.h"
 
+#include "absl/strings/string_view.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -20,6 +22,7 @@ using AiFilters::Transcoder::TranscoderFilter;
 using AiFilters::Transcoder::TranscoderFilterConfig;
 using EncodeSseFuzzInput =
     envoy::extensions::filters::http::ai_protocol_manager::EncodeSseFuzzInput;
+using LifecycleEvent = envoy::extensions::filters::http::ai_protocol_manager::LifecycleEvent;
 using TranscoderProto = envoy::extensions::http::ai_filters::transcoder::v3::Transcoder;
 
 AiFilterFactories createAiFilterFactories(Stats::Scope& scope) {
@@ -43,8 +46,9 @@ AiFilterFactories createAiFilterFactories(Stats::Scope& scope) {
   };
 }
 
-FuzzRunner::Result run(const RouteConfig& route_config, const EncodeSseFuzzInput& input,
-                       bool fragmented) {
+// Creates the filter and delivers a fixed request and the response headers. Every run of an input
+// starts here.
+FuzzRunner& setUp(const RouteConfig& route_config, const EncodeSseFuzzInput& input) {
   static FuzzRunner runner;
   static const AiFilterFactories ai_filter_factories = createAiFilterFactories(runner.scope());
 
@@ -60,8 +64,44 @@ FuzzRunner::Result run(const RouteConfig& route_config, const EncodeSseFuzzInput
                         {"content-type", "application/json"}});
   runner.decodeBody(R"({"model":"gpt-4"})");
   runner.encodeHeaders({{":status", "200"}, {"content-type", "text/event-stream"}});
+  return runner;
+}
+
+FuzzRunner::Result run(const RouteConfig& route_config, const EncodeSseFuzzInput& input,
+                       bool fragmented) {
+  FuzzRunner& runner = setUp(route_config, input);
   runner.encodeBody(input.body(), input.fragmentation_seed(), fragmented);
   return runner.finish();
+}
+
+// Plays the fuzzed lifecycle events over the response body, then resets the stream.
+void runLifecycle(const RouteConfig& route_config, const EncodeSseFuzzInput& input) {
+  FuzzRunner& runner = setUp(route_config, input);
+  absl::string_view body = input.body();
+  bool end_stream = false;
+  for (const LifecycleEvent& event : input.lifecycle_events()) {
+    switch (event.event_case()) {
+    case LifecycleEvent::kDataSize: {
+      if (end_stream) {
+        break;
+      }
+      const absl::string_view data = body.substr(0, event.data_size());
+      body.remove_prefix(data.size());
+      end_stream = body.empty();
+      runner.encodeData(data, end_stream);
+      break;
+    }
+    case LifecycleEvent::kWriteBufferFull:
+      runner.setDownstreamWriteBufferFull(event.write_buffer_full());
+      break;
+    case LifecycleEvent::kRunEventLoop:
+      runner.runEventLoopOnce();
+      break;
+    case LifecycleEvent::EVENT_NOT_SET:
+      break;
+    }
+  }
+  runner.finish();
 }
 
 DEFINE_PROTO_FUZZER(const EncodeSseFuzzInput& input) {
@@ -77,6 +117,8 @@ DEFINE_PROTO_FUZZER(const EncodeSseFuzzInput& input) {
   FuzzRunner::Result fragmented = run(*route_config, input, /*fragmented=*/true);
   FuzzRunner::Result whole = run(*route_config, input, /*fragmented=*/false);
   FuzzRunner::verifyEquivalent(fragmented, whole);
+
+  runLifecycle(*route_config, input);
 }
 
 } // namespace
