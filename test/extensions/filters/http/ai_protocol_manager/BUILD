@@ -375,6 +375,7 @@ envoy_cc_test_library(
     srcs = ["fuzz_lib.cc"],
     hdrs = ["fuzz_lib.h"],
     deps = [
+        "//envoy/api:api_interface",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:codes_interface",
         "//source/common/buffer:buffer_lib",

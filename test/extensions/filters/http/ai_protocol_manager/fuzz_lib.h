@@ -2,11 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
 
+#include "envoy/api/api.h"
 #include "envoy/data/ai/v3/request_info.pb.h"
 #include "envoy/data/ai/v3/token_usage.pb.h"
 #include "envoy/event/dispatcher.h"
@@ -62,15 +62,17 @@ public:
   static void verifyEquivalent(const Result& fragmented, const Result& whole);
 
 private:
-  void runPostedCallbacks();
-
   Stats::TestUtil::TestStore stats_store_;
   ExternalBufferFactorySharedPtr buffer_factory_{std::make_shared<InMemoryExternalBufferFactory>()};
   testing::NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   testing::NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  // The filter schedules its deferred work on a real event loop, so that work is run, cancelled
+  // and destroyed the way Envoy does it. Declared after the mock callbacks, which install the
+  // simulated time that the event loop then shares.
+  Api::ApiPtr api_;
+  Event::DispatcherPtr dispatcher_;
   const RouteConfig* route_config_{nullptr};
   uint32_t decoder_buffer_limit_{0};
-  std::deque<Event::PostCb> posted_callbacks_;
   std::unique_ptr<AiProtocolManagerFilter> filter_;
   Result result_;
 };
