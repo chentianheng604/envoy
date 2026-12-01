@@ -4,6 +4,20 @@ package envoy.extensions.filters.http.ai_protocol_manager;
 
 import "envoy/type/ai/v3/llm_binding.proto";
 import "envoy/type/ai/v3/llm_protocol.proto";
+import "google/protobuf/empty.proto";
+
+// One thing that happens to a stream while its fuzzed body is in flight. Each test below plays its
+// `lifecycle_events` in order and resets the stream after the last one, wherever that leaves it.
+message LifecycleEvent {
+  oneof event {
+    // This many more bytes of the body arrive. The last byte of the body ends the stream.
+    uint32 data_size = 1;
+    // The write buffer that the filter forwards the body into fills up (true) or drains (false).
+    bool write_buffer_full = 2;
+    // The event loop runs one iteration, which runs the work the filter has deferred so far.
+    google.protobuf.Empty run_event_loop = 3;
+  }
+}
 
 // Input for encode_sse_fuzz_test (SSE response transcoding and token usage extraction).
 message EncodeSseFuzzInput {
@@ -13,6 +27,7 @@ message EncodeSseFuzzInput {
   envoy.type.ai.v3.LLMProtocol response_protocol = 4;
   uint32 max_sse_event_size = 5;
   uint32 max_parsed_sse_events = 6;
+  repeated LifecycleEvent lifecycle_events = 7;
 }
 
 // Input for encode_unary_fuzz_test (unary JSON response transcoding and token usage extraction).
@@ -22,6 +37,7 @@ message EncodeUnaryFuzzInput {
   envoy.type.ai.v3.LLMProtocol request_protocol = 3;
   envoy.type.ai.v3.LLMProtocol response_protocol = 4;
   uint32 max_json_body_size = 5;
+  repeated LifecycleEvent lifecycle_events = 6;
 }
 
 // Input for decode_fuzz_test (request JSON parsing, transcoding, bindings, and request_info).
@@ -35,4 +51,5 @@ message DecodeFuzzInput {
   envoy.type.ai.v3.LLMBinding response_binding = 7;
   uint32 inline_string_threshold_bytes = 8;
   uint32 decoder_buffer_limit = 9;
+  repeated LifecycleEvent lifecycle_events = 10;
 }

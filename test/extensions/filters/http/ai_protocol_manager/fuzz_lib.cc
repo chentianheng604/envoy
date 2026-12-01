@@ -52,8 +52,18 @@ FuzzRunner::FuzzRunner()
     return decoder_buffer_limit_;
   });
   ON_CALL(decoder_callbacks_, dispatcher()).WillByDefault(ReturnRef(*dispatcher_));
+  ON_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(_))
+      .WillByDefault([this](Http::UpstreamWatermarkCallbacks& callbacks) {
+        upstream_watermark_callbacks_ = &callbacks;
+      });
+  ON_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(_))
+      .WillByDefault(
+          [this](Http::UpstreamWatermarkCallbacks&) { upstream_watermark_callbacks_ = nullptr; });
+  // The filter chain is gone once the filter has been destroyed, so the hooks below check that the
+  // filter no longer calls into it.
   ON_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
       .WillByDefault([this](Buffer::Instance& data, bool end_stream) {
+        FUZZ_ASSERT(filter_ != nullptr);
         result_.body.append(data.toString());
         result_.end_stream = result_.end_stream || end_stream;
       });
@@ -61,6 +71,7 @@ FuzzRunner::FuzzRunner()
       .WillByDefault([this](Http::Code code, absl::string_view,
                             std::function<void(Http::ResponseHeaderMap&)>,
                             std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        FUZZ_ASSERT(filter_ != nullptr);
         result_.local_reply_code = code;
         ++result_.local_reply_calls;
       });
@@ -75,6 +86,7 @@ FuzzRunner::FuzzRunner()
   ON_CALL(encoder_callbacks_, dispatcher()).WillByDefault(ReturnRef(*dispatcher_));
   ON_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
       .WillByDefault([this](Buffer::Instance& data, bool end_stream) {
+        FUZZ_ASSERT(filter_ != nullptr);
         result_.body.append(data.toString());
         result_.end_stream = result_.end_stream || end_stream;
       });
@@ -82,6 +94,7 @@ FuzzRunner::FuzzRunner()
       .WillByDefault([this](Http::Code code, absl::string_view,
                             std::function<void(Http::ResponseHeaderMap&)>,
                             std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        FUZZ_ASSERT(filter_ != nullptr);
         result_.local_reply_code = code;
         ++result_.local_reply_calls;
       });
@@ -98,6 +111,8 @@ void FuzzRunner::createFilter(const RouteConfig& route_config,
   result_ = {};
   route_config_ = &route_config;
   decoder_buffer_limit_ = decoder_buffer_limit;
+  upstream_write_buffer_full_ = false;
+  downstream_write_buffer_full_ = false;
   decoder_callbacks_.stream_info_.filter_state_ =
       std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::FilterChain);
 
@@ -112,14 +127,17 @@ void FuzzRunner::decodeHeaders(Http::TestRequestHeaderMapImpl headers) {
   filter_->decodeHeaders(result_.headers, /*end_stream=*/false);
 }
 
+void FuzzRunner::decodeData(absl::string_view data, bool end_stream) {
+  Buffer::OwnedImpl buffer(data);
+  filter_->decodeData(buffer, end_stream);
+}
+
 void FuzzRunner::decodeBody(absl::string_view body, uint64_t seed, bool fragmented) {
   for (absl::string_view slice : splitChunks(body, seed, fragmented)) {
-    Buffer::OwnedImpl chunk(slice);
-    filter_->decodeData(chunk, /*end_stream=*/false);
+    decodeData(slice, /*end_stream=*/false);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
-  Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
-  filter_->decodeData(tail, /*end_stream=*/true);
+  decodeData(fragmented ? absl::string_view{} : body, /*end_stream=*/true);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -128,15 +146,54 @@ void FuzzRunner::encodeHeaders(Http::TestResponseHeaderMapImpl headers) {
   filter_->encodeHeaders(headers, /*end_stream=*/false);
 }
 
+void FuzzRunner::encodeData(absl::string_view data, bool end_stream) {
+  Buffer::OwnedImpl buffer(data);
+  filter_->encodeData(buffer, end_stream);
+}
+
 void FuzzRunner::encodeBody(absl::string_view body, uint64_t seed, bool fragmented) {
   for (absl::string_view slice : splitChunks(body, seed, fragmented)) {
-    Buffer::OwnedImpl chunk(slice);
-    filter_->encodeData(chunk, /*end_stream=*/false);
+    encodeData(slice, /*end_stream=*/false);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
-  Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
-  filter_->encodeData(tail, /*end_stream=*/true);
+  encodeData(fragmented ? absl::string_view{} : body, /*end_stream=*/true);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
+}
+
+void FuzzRunner::setUpstreamWriteBufferFull(bool full) {
+  if (full == upstream_write_buffer_full_) {
+    return;
+  }
+  upstream_write_buffer_full_ = full;
+  if (upstream_watermark_callbacks_ == nullptr) {
+    return;
+  }
+  if (full) {
+    upstream_watermark_callbacks_->onAboveWriteBufferHighWatermark();
+  } else {
+    upstream_watermark_callbacks_->onBelowWriteBufferLowWatermark();
+  }
+}
+
+void FuzzRunner::setDownstreamWriteBufferFull(bool full) {
+  if (full == downstream_write_buffer_full_) {
+    return;
+  }
+  downstream_write_buffer_full_ = full;
+  for (Http::DownstreamWatermarkCallbacks* callbacks : decoder_callbacks_.callbacks_) {
+    if (full) {
+      callbacks->onAboveWriteBufferHighWatermark();
+    } else {
+      callbacks->onBelowWriteBufferLowWatermark();
+    }
+  }
+}
+
+void FuzzRunner::runEventLoopOnce() {
+  // run(NonBlock) keeps iterating for as long as it finds work, so ask for the exit from inside
+  // the iteration instead.
+  dispatcher_->post([this]() { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit);
 }
 
 FuzzRunner::Result FuzzRunner::finish() {
