@@ -18,7 +18,7 @@ namespace AiProtocolManager {
 namespace {
 
 using ::testing::_;
-using ::testing::NiceMock;
+using ::testing::ReturnRef;
 
 std::vector<absl::string_view> splitChunks(absl::string_view body, uint64_t seed, bool fragmented) {
   if (!fragmented) {
@@ -39,7 +39,8 @@ std::vector<absl::string_view> splitChunks(absl::string_view body, uint64_t seed
 
 } // namespace
 
-FuzzRunner::FuzzRunner() {
+FuzzRunner::FuzzRunner()
+    : api_(Api::createApiForTest()), dispatcher_(api_->allocateDispatcher("fuzz")) {
   // MockStreamInfo defaults start_time_ to wall-clock now(). TranscoderFilter snapshots
   // decoder_callbacks_.streamInfo().startTime() at construction (during finalizeDecode()) and
   // emits it as OpenAI's "created" field, so pin it across runs.
@@ -50,18 +51,7 @@ FuzzRunner::FuzzRunner() {
   ON_CALL(decoder_callbacks_, bufferLimit()).WillByDefault([this]() {
     return decoder_buffer_limit_;
   });
-  ON_CALL(decoder_callbacks_.dispatcher_, post(_)).WillByDefault([this](Event::PostCb cb) {
-    posted_callbacks_.push_back(std::move(cb));
-  });
-  ON_CALL(decoder_callbacks_.dispatcher_, createSchedulableCallback_(_))
-      .WillByDefault([this](std::function<void()> cb) {
-        auto* scb =
-            new NiceMock<Event::MockSchedulableCallback>(&decoder_callbacks_.dispatcher_, cb);
-        auto schedule = [this, cb]() { posted_callbacks_.push_back(cb); };
-        ON_CALL(*scb, scheduleCallbackCurrentIteration()).WillByDefault(schedule);
-        ON_CALL(*scb, scheduleCallbackNextIteration()).WillByDefault(schedule);
-        return scb;
-      });
+  ON_CALL(decoder_callbacks_, dispatcher()).WillByDefault(ReturnRef(*dispatcher_));
   ON_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
       .WillByDefault([this](Buffer::Instance& data, bool end_stream) {
         result_.body.append(data.toString());
@@ -82,18 +72,7 @@ FuzzRunner::FuzzRunner() {
   ON_CALL(encoder_callbacks_, mostSpecificPerFilterConfig()).WillByDefault([this]() {
     return route_config_;
   });
-  ON_CALL(encoder_callbacks_.dispatcher_, post(_)).WillByDefault([this](Event::PostCb cb) {
-    posted_callbacks_.push_back(std::move(cb));
-  });
-  ON_CALL(encoder_callbacks_.dispatcher_, createSchedulableCallback_(_))
-      .WillByDefault([this](std::function<void()> cb) {
-        auto* scb =
-            new NiceMock<Event::MockSchedulableCallback>(&encoder_callbacks_.dispatcher_, cb);
-        auto schedule = [this, cb]() { posted_callbacks_.push_back(cb); };
-        ON_CALL(*scb, scheduleCallbackCurrentIteration()).WillByDefault(schedule);
-        ON_CALL(*scb, scheduleCallbackNextIteration()).WillByDefault(schedule);
-        return scb;
-      });
+  ON_CALL(encoder_callbacks_, dispatcher()).WillByDefault(ReturnRef(*dispatcher_));
   ON_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
       .WillByDefault([this](Buffer::Instance& data, bool end_stream) {
         result_.body.append(data.toString());
@@ -139,14 +118,14 @@ void FuzzRunner::decodeBody(absl::string_view body, uint64_t seed, bool fragment
     if (filter_->decodeData(chunk, /*end_stream=*/false) == Http::FilterDataStatus::Continue) {
       result_.body.append(chunk.toString());
     }
-    runPostedCallbacks();
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
   Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
   if (filter_->decodeData(tail, /*end_stream=*/true) == Http::FilterDataStatus::Continue) {
     result_.body.append(tail.toString());
     result_.end_stream = true;
   }
-  runPostedCallbacks();
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
 void FuzzRunner::encodeHeaders(Http::TestResponseHeaderMapImpl headers) {
@@ -160,28 +139,23 @@ void FuzzRunner::encodeBody(absl::string_view body, uint64_t seed, bool fragment
     if (filter_->encodeData(chunk, /*end_stream=*/false) == Http::FilterDataStatus::Continue) {
       result_.body.append(chunk.toString());
     }
-    runPostedCallbacks();
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
   Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
   if (filter_->encodeData(tail, /*end_stream=*/true) == Http::FilterDataStatus::Continue) {
     result_.body.append(tail.toString());
     result_.end_stream = true;
   }
-  runPostedCallbacks();
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
 FuzzRunner::Result FuzzRunner::finish() {
   filter_->onDestroy();
   filter_.reset();
+  // Whatever the stream left scheduled must be inert by now; run it here rather than during the
+  // next stream.
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
   return std::move(result_);
-}
-
-void FuzzRunner::runPostedCallbacks() {
-  while (!posted_callbacks_.empty()) {
-    Event::PostCb cb = std::move(posted_callbacks_.front());
-    posted_callbacks_.pop_front();
-    cb();
-  }
 }
 
 void FuzzRunner::verifyEquivalent(const Result& fragmented, const Result& whole) {
