@@ -245,3 +245,33 @@ To use extensible runtime:
    same ``StreamInfo`` are not guaranteed to return the same value. As with
    ``Runtime::runtimeFeatureEnabled``, callers that need the same value across multiple calls should
    evaluate the feature once and store the result.
+
+A provider that keeps state per connection or per request can set it up early by overriding two
+optional hooks of ``ExtensibleRuntime::Provider``:
+
+* ``onConnectionAccepted`` is called when a downstream connection is accepted, before any listener
+  filter runs.
+* ``onRequestHeaders`` is called when the HTTP connection manager receives the headers of a
+  downstream request, before it validates or modifies the headers, selects a route, or runs HTTP
+  filters.
+
+.. code-block:: cpp
+
+   class MyProvider : public ExtensibleRuntime::Provider {
+   public:
+     void onConnectionAccepted(const Network::ConnectionSocket& socket,
+                               StreamInfo::StreamInfo& stream_info) const override {
+       // Store connection-level state, for example in stream_info.filterState().
+     }
+
+     void onRequestHeaders(const Http::RequestHeaderMap& request_headers,
+                           StreamInfo::StreamInfo& stream_info) const override {
+       // Store request-level state, for example in stream_info.filterState().
+     }
+
+     // ...
+   };
+
+Features can also be evaluated with a ``StreamInfo`` that no hook has seen, for example the
+``StreamInfo`` of a request that Envoy itself sends through its asynchronous HTTP client. A provider
+must handle a ``StreamInfo`` without its state.

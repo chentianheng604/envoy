@@ -21,6 +21,7 @@
 #include "test/mocks/filesystem/mocks.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/local_info/mocks.h"
+#include "test/mocks/network/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/mocks.h"
@@ -1094,6 +1095,59 @@ TEST(ExtensibleRuntimeTest, EvaluatesWithRegisteredProvider) {
       .WillOnce(Return(false));
   EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
       "envoy.reloadable_features.test_feature_true", stream_info));
+}
+
+TEST(ExtensibleRuntimeTest, HooksDoNothingWithoutProvider) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  NiceMock<Network::MockConnectionSocket> socket;
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(nullptr, ExtensibleRuntime::ProviderSingleton::getExisting());
+
+  ExtensibleRuntime::onConnectionAccepted(socket, stream_info);
+  ExtensibleRuntime::onRequestHeaders(request_headers, stream_info);
+}
+
+TEST(ExtensibleRuntimeTest, HooksNotifyRegisteredProvider) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  NiceMock<Network::MockConnectionSocket> socket;
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  EXPECT_CALL(*provider_ptr, onConnectionAccepted(Ref(socket), Ref(stream_info)));
+  ExtensibleRuntime::onConnectionAccepted(socket, stream_info);
+
+  EXPECT_CALL(*provider_ptr, onRequestHeaders(Ref(request_headers), Ref(stream_info)));
+  ExtensibleRuntime::onRequestHeaders(request_headers, stream_info);
+}
+
+// A provider that only implements feature evaluation.
+class EvaluationOnlyProvider : public ExtensibleRuntime::Provider {
+public:
+  bool runtimeFeatureEnabled(absl::string_view) const override { return true; }
+  bool connectionRuntimeFeatureEnabled(absl::string_view,
+                                       const StreamInfo::StreamInfo&) const override {
+    return true;
+  }
+  bool requestRuntimeFeatureEnabled(absl::string_view,
+                                    const StreamInfo::StreamInfo&) const override {
+    return true;
+  }
+};
+
+// The hooks are optional: a provider that does not override them is still notified safely.
+TEST(ExtensibleRuntimeTest, HooksAreOptionalForProviders) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  NiceMock<Network::MockConnectionSocket> socket;
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(
+      std::make_unique<EvaluationOnlyProvider>());
+
+  ExtensibleRuntime::onConnectionAccepted(socket, stream_info);
+  ExtensibleRuntime::onRequestHeaders(request_headers, stream_info);
+  EXPECT_TRUE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_false", stream_info));
 }
 
 // Test RTDS layer(s).

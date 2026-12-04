@@ -1,5 +1,9 @@
 #include <chrono>
 
+#include "source/common/router/string_accessor_impl.h"
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
+
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/common/http/custom_header_extension.h"
 #include "test/extensions/filters/network/common/fuzz/utils/fakes.h"
@@ -613,6 +617,69 @@ TEST_F(HttpConnectionManagerImplTest, CannotContinueDecodingAfterRecreateStream)
   // Should not continue headers of filter 1.
   EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true)).Times(0);
   decoder_filters_[0]->callbacks_->continueDecoding();
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// The extensible runtime provider is notified of the request headers before the connection manager
+// modifies them and before HTTP filters run, with the StreamInfo that the filters see.
+TEST_F(HttpConnectionManagerImplTest, ExtensibleRuntimeProviderNotifiedOfRequestHeaders) {
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  setup();
+  setupFilterChain(1, 0);
+
+  const StreamInfo::StreamInfo* provider_stream_info = nullptr;
+  EXPECT_CALL(*provider_ptr, onRequestHeaders(_, _))
+      .WillOnce([&provider_stream_info](const RequestHeaderMap& headers,
+                                        StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ("host", headers.getHostValue());
+        // The connection manager has not added its own headers yet.
+        EXPECT_EQ(nullptr, headers.ForwardedFor());
+        provider_stream_info = &stream_info;
+      });
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+        EXPECT_NE(nullptr, headers.ForwardedFor());
+        EXPECT_NE(nullptr, provider_stream_info);
+        EXPECT_EQ(provider_stream_info, &decoder_filters_[0]->callbacks_->streamInfo());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  startRequest(true);
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// A recreated stream is reported to the extensible runtime provider again. Filter state that the
+// provider stored with request life span on the original stream is visible on the new one.
+TEST_F(HttpConnectionManagerImplTest, ExtensibleRuntimeProviderNotifiedOfRecreatedStream) {
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  setup();
+  setupFilterChain(1, 0, 2);
+
+  const std::string state_name = "test.extensible_runtime.request_state";
+  EXPECT_CALL(*provider_ptr, onRequestHeaders(_, _))
+      .WillOnce([&state_name](const RequestHeaderMap&, StreamInfo::StreamInfo& stream_info) {
+        EXPECT_FALSE(stream_info.filterState()->hasDataWithName(state_name));
+        stream_info.filterState()->setData(state_name,
+                                           std::make_shared<Router::StringAccessorImpl>("state"),
+                                           StreamInfo::FilterState::LifeSpan::Request);
+      })
+      .WillOnce([&state_name](const RequestHeaderMap&, StreamInfo::StreamInfo& stream_info) {
+        EXPECT_TRUE(stream_info.filterState()->hasDataWithName(state_name));
+      });
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    decoder_filters_[0]->callbacks_->recreateStream(nullptr);
+    return FilterHeadersStatus::StopIteration;
+  });
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+
+  startRequest(true);
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 

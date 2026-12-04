@@ -9,12 +9,15 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
 #include "source/extensions/bootstrap/internal_listener/active_internal_listener.h"
 #include "source/extensions/bootstrap/internal_listener/thread_local_registry.h"
 
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/common.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/runtime/mocks.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/test_runtime.h"
 
@@ -105,6 +108,43 @@ TEST_F(ActiveInternalListenerTest, AcceptSocketAndCreateListenerFilter) {
         cb.socket().connectionInfoProvider().restoreLocalAddress(original_dst_address);
         return Network::FilterStatus::Continue;
       });
+  EXPECT_CALL(*test_listener_filter, destroy_());
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
+  internal_listener_->onAccept(Network::ConnectionSocketPtr{accepted_socket});
+  EXPECT_CALL(*generic_listener_, onDestroy());
+}
+
+// The extensible runtime provider is notified of a connection accepted by an internal listener
+// before listener filters run.
+TEST_F(ActiveInternalListenerTest, ExtensibleRuntimeProviderNotifiedBeforeListenerFilters) {
+  addListener();
+  expectFilterChainFactory();
+  Network::MockListenerFilter* test_listener_filter = new Network::MockListenerFilter();
+  Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
+
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
+        manager.addAcceptFilter(listener_filter_matcher_,
+                                Network::ListenerFilterPtr{test_listener_filter});
+        return true;
+      });
+  const StreamInfo::FilterState* provider_filter_state = nullptr;
+  EXPECT_CALL(*provider_ptr, onConnectionAccepted(testing::Ref(*accepted_socket), _))
+      .WillOnce([&provider_filter_state](const Network::ConnectionSocket&,
+                                         StreamInfo::StreamInfo& stream_info) {
+        provider_filter_state = stream_info.filterState().get();
+      });
+  EXPECT_CALL(*test_listener_filter, onAccept(_))
+      .WillOnce(
+          [&provider_filter_state](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+            EXPECT_NE(nullptr, provider_filter_state);
+            EXPECT_EQ(provider_filter_state, &cb.filterState());
+            return Network::FilterStatus::Continue;
+          });
   EXPECT_CALL(*test_listener_filter, destroy_());
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
   internal_listener_->onAccept(Network::ConnectionSocketPtr{accepted_socket});
