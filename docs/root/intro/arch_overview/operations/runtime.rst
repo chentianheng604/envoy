@@ -93,15 +93,29 @@ To introduce and track a breaking change:
    ``%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%``.
 
 3. To check in the code whether the breaking change is enabled or disabled, use the
-   ``BREAKING_CHANGE_ENABLED`` macro:
+   ``REQUEST_BREAKING_CHANGE_ENABLED`` macro where the ``StreamInfo`` of the request is available:
+
+   .. code-block:: cpp
+
+     if (REQUEST_BREAKING_CHANGE_ENABLED(my_breaking_change, stream_info)) {
+       // Code path when the breaking change is enabled.
+     } else {
+       // Code path when the breaking change is disabled.
+     }
+
+   Use the ``BREAKING_CHANGE_ENABLED`` macro where no request is available:
 
    .. code-block:: cpp
 
      if (BREAKING_CHANGE_ENABLED(my_breaking_change)) {
        // Code path when the breaking change is enabled.
-     } else {
-       // Code path when the breaking change is disabled.
      }
+
+   When :ref:`extensible runtime <arch_overview_runtime_extensible_runtime>` is configured, both
+   macros evaluate the breaking change through the configured ``ExtensibleRuntime::Provider``, and
+   ``REQUEST_BREAKING_CHANGE_ENABLED`` passes it the ``StreamInfo`` of the request. This allows a
+   breaking change to be enabled for a part of the traffic. Otherwise both macros read the
+   ``envoy.reloadable_features.<flag_name>`` flag.
 
 .. _arch_overview_runtime_breaking_changes_observability:
 
@@ -240,6 +254,10 @@ To use extensible runtime:
    <envoy_v3_api_field_config.bootstrap.v3.LayeredRuntime.extensible_runtime>` is configured, these
    functions evaluate flags through the configured ``ExtensibleRuntime::Provider``; when unset, they
    fall back to ``Runtime::runtimeFeatureEnabled(feature)``.
+
+   The ``BREAKING_CHANGE_ENABLED`` and ``REQUEST_BREAKING_CHANGE_ENABLED`` macros described in
+   :ref:`Introducing a breaking change <arch_overview_runtime_breaking_changes>` evaluate breaking
+   changes through the configured provider in the same way.
 
    Because a provider's state can change during a connection or request, repeated calls with the
    same ``StreamInfo`` are not guaranteed to return the same value. As with

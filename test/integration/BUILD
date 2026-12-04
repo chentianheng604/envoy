@@ -1096,8 +1096,12 @@ envoy_cc_test(
     ],
     deps = [
         ":http_integration_lib",
+        "//envoy/registry",
+        "//envoy/runtime:extensible_runtime_interface",
         "//source/common/runtime:breaking_changes",
+        "//source/common/runtime:runtime_features_lib",
         "//test/integration/filters:breaking_change_filter_lib",
+        "//test/test_common:registry_lib",
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/flags:flag",
     ],

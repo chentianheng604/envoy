@@ -3,10 +3,20 @@
 #include <string>
 
 #include "source/common/runtime/breaking_changes.h"
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
+#include "test/mocks/runtime/mocks.h"
+#include "test/mocks/stream_info/mocks.h"
+
 #include "absl/flags/flag.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+
+using testing::NiceMock;
+using testing::Ref;
+using testing::Return;
 
 namespace Envoy {
 namespace Runtime {
@@ -107,6 +117,49 @@ TEST_F(BreakingChangesTrackerTest, BreakingChangeEnabledMacro) {
 
   EXPECT_FALSE(BREAKING_CHANGE_ENABLED(test_enabled_breaking_change));
   EXPECT_TRUE(BREAKING_CHANGE_ENABLED(test_disabled_breaking_change));
+}
+
+TEST_F(BreakingChangesTrackerTest, RequestBreakingChangeEnabledMacro) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(REQUEST_BREAKING_CHANGE_ENABLED(test_enabled_breaking_change, stream_info));
+  EXPECT_FALSE(REQUEST_BREAKING_CHANGE_ENABLED(test_disabled_breaking_change, stream_info));
+
+  absl::SetFlag(&FLAGS_envoy_reloadable_features_test_enabled_breaking_change, false);
+  absl::SetFlag(&FLAGS_envoy_reloadable_features_test_disabled_breaking_change, true);
+
+  EXPECT_FALSE(REQUEST_BREAKING_CHANGE_ENABLED(test_enabled_breaking_change, stream_info));
+  EXPECT_TRUE(REQUEST_BREAKING_CHANGE_ENABLED(test_disabled_breaking_change, stream_info));
+}
+
+// With an extensible runtime provider registered, the macros evaluate the breaking change through
+// the provider instead of reading the flag.
+TEST_F(BreakingChangesTrackerTest, BreakingChangeEnabledMacrosUseExtensibleRuntimeProvider) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  EXPECT_CALL(*provider_ptr,
+              runtimeFeatureEnabled("envoy.reloadable_features.test_disabled_breaking_change"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(BREAKING_CHANGE_ENABLED(test_disabled_breaking_change));
+
+  EXPECT_CALL(*provider_ptr,
+              runtimeFeatureEnabled("envoy.reloadable_features.test_enabled_breaking_change"))
+      .WillOnce(Return(false));
+  EXPECT_FALSE(BREAKING_CHANGE_ENABLED(test_enabled_breaking_change));
+
+  EXPECT_CALL(*provider_ptr,
+              requestRuntimeFeatureEnabled(
+                  "envoy.reloadable_features.test_disabled_breaking_change", Ref(stream_info)))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(REQUEST_BREAKING_CHANGE_ENABLED(test_disabled_breaking_change, stream_info));
+
+  EXPECT_CALL(*provider_ptr,
+              requestRuntimeFeatureEnabled("envoy.reloadable_features.test_enabled_breaking_change",
+                                           Ref(stream_info)))
+      .WillOnce(Return(false));
+  EXPECT_FALSE(REQUEST_BREAKING_CHANGE_ENABLED(test_enabled_breaking_change, stream_info));
 }
 
 } // namespace

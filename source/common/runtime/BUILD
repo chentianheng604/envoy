@@ -143,6 +143,8 @@ envoy_cc_library(
     ],
     deps = [
         ":breaking_changes_flags",
+        ":extensible_runtime_lib",
+        "//envoy/runtime:extensible_runtime_interface",
         "//envoy/stream_info:filter_state_interface",
         "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/flags:flag",

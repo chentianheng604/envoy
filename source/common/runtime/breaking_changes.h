@@ -4,9 +4,11 @@
 #include <optional>
 #include <string>
 
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/stream_info/filter_state.h"
 
 #include "source/common/runtime/breaking_changes_flags.h"
+#include "source/common/runtime/extensible_runtime.h"
 
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
@@ -30,10 +32,40 @@ ABSL_DECLARE_FLAG(bool, breaking_change_observability_enabled);
 // Declare all breaking changes flags, so they can be accessed directly for efficiency.
 ALL_BREAKING_CHANGES(DECLARE_BREAKING_CHANGE, DECLARE_BREAKING_CHANGE)
 
-#define BREAKING_CHANGE_ENABLED(name) absl::GetFlag(FLAGS_envoy_reloadable_features_##name)
+// Evaluate whether a breaking change is enabled, without connection or request context.
+#define BREAKING_CHANGE_ENABLED(name)                                                              \
+  ::Envoy::Runtime::breakingChangeEnabled("envoy.reloadable_features." #name,                      \
+                                          FLAGS_envoy_reloadable_features_##name)
+
+// Evaluate whether a request-level breaking change is enabled for the request that stream_info
+// belongs to.
+#define REQUEST_BREAKING_CHANGE_ENABLED(name, stream_info)                                         \
+  ::Envoy::Runtime::requestBreakingChangeEnabled(                                                  \
+      "envoy.reloadable_features." #name, FLAGS_envoy_reloadable_features_##name, stream_info)
 
 namespace Envoy {
 namespace Runtime {
+
+// The functions below back the BREAKING_CHANGE_ENABLED macros. When an ExtensibleRuntime::Provider
+// is configured, the breaking change is evaluated through it, like any other runtime feature.
+// Otherwise the flag is read directly, without a lookup by name.
+
+inline bool breakingChangeEnabled(absl::string_view feature, const absl::Flag<bool>& flag) {
+  const ExtensibleRuntime::Provider* provider = ExtensibleRuntime::ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    return provider->runtimeFeatureEnabled(feature);
+  }
+  return absl::GetFlag(flag);
+}
+
+inline bool requestBreakingChangeEnabled(absl::string_view feature, const absl::Flag<bool>& flag,
+                                         const StreamInfo::StreamInfo& stream_info) {
+  const ExtensibleRuntime::Provider* provider = ExtensibleRuntime::ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    return provider->requestRuntimeFeatureEnabled(feature, stream_info);
+  }
+  return absl::GetFlag(flag);
+}
 
 constexpr absl::string_view BreakingChangesTrackerDataName = "envoy.breaking_changes_tracker";
 
